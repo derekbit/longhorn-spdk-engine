@@ -129,8 +129,18 @@ type Engine struct {
 	ActualSize uint64
 	Frontend   string
 
+	// The replica NVMe controllers are attached with the timeout of the last RW replica
+	// (ctrlrLossTimeout, fastIOFailTimeoutSec). The engine itself fails the other
+	// replicas after replicaTimeout. See enforceReplicaTimeout.
+	replicaTimeout       time.Duration
 	ctrlrLossTimeout     int
 	fastIOFailTimeoutSec int
+
+	// replicaFailureLock makes "fail a replica unless it is the last RW one" atomic. It
+	// can be taken with or without the Engine lock.
+	replicaFailureLock  sync.Mutex
+	replicaTimeoutState replicaTimeoutState
+
 	// backends maps each peer's name to its Backend. Each one provides a base
 	// bdev to the engine's bdev_raid1: one per replica in RAID1 mode
 	// (replicaBackend), or a single shardGroupBackend in EC mode. The Backend
@@ -210,10 +220,6 @@ func NewEngine(engineName, volumeName, frontend string, specSize uint64, engineU
 		Frontend:   frontend,
 		SpecSize:   specSize,
 
-		// TODO: support user-defined values
-		ctrlrLossTimeout:     replicaCtrlrLossTimeoutSec,
-		fastIOFailTimeoutSec: replicaFastIOFailTimeoutSec,
-
 		backends: map[string]Backend{},
 
 		NvmeTcpTarget: &NvmeTcpTarget{},
@@ -231,6 +237,7 @@ func NewEngine(engineName, volumeName, frontend string, specSize uint64, engineU
 		newServiceClient: newServiceClient,
 	}
 	e.replicaAdder = &realReplicaAdder{e: e}
+	e.setReplicaTimeout(0)
 	return e
 }
 
@@ -246,6 +253,7 @@ func (e *Engine) Create(spdkClient *spdkclient.Client, replicaAddressMap map[str
 		"replicaAddressMap": replicaAddressMap,
 		"salvageRequested":  salvageRequested,
 		"frontend":          e.Frontend,
+		"replicaTimeout":    e.replicaTimeout,
 	}).Info("Creating engine")
 
 	requireUpdate := true
@@ -3045,14 +3053,16 @@ func (e *Engine) recordBrokenReplicaAsRestoreErrorSource(spdkClient *spdkclient.
 	e.restore.RecordErrorSource(replicaName)
 }
 
-// restorePreflightRetryInterval and restorePreflightTimeout control how often
+// restorePreflightRetryInterval and restorePreflightTimeoutFn control how often
 // and for how long the restore preflight re-checks a broken replica I/O path
-// before giving up. The timeout must exceed replicaCtrlrLossTimeoutSec,
-// because SPDK can still reconnect the controller within that time. They are
-// package-level variables so tests can adjust them.
+// before giving up. The timeout must exceed the ctrlr loss timeout of the
+// replica NVMe controllers, because SPDK can still reconnect a controller
+// within that time. They are package-level variables so tests can adjust them.
 var (
 	restorePreflightRetryInterval = 5 * time.Second
-	restorePreflightTimeout       = 2 * replicaCtrlrLossTimeoutSec * time.Second
+	restorePreflightTimeoutFn     = func(e *Engine) time.Duration {
+		return 2 * time.Duration(e.ctrlrLossTimeout) * time.Second
+	}
 )
 
 // preflightReplicaIOPathsForRestore verifies that every replica has a usable
@@ -3066,7 +3076,8 @@ var (
 //
 // It sleeps between re-checks. Do not call it with the engine lock held.
 func (e *Engine) preflightReplicaIOPathsForRestore(spdkClient *spdkclient.Client) (string, error) {
-	deadline := time.Now().Add(restorePreflightTimeout)
+	timeout := restorePreflightTimeoutFn(e)
+	deadline := time.Now().Add(timeout)
 	for {
 		replicaName, detail, queryErr := e.findReplicaWithoutUsableIOPath(spdkClient)
 		if replicaName == "" && queryErr == nil {
@@ -3080,7 +3091,7 @@ func (e *Engine) preflightReplicaIOPathsForRestore(spdkClient *spdkclient.Client
 			reason = errors.Wrap(queryErr, "cannot verify the replica NVMe I/O paths")
 		}
 		if time.Now().After(deadline) {
-			return replicaName, errors.Wrapf(reason, "restore preflight failed after re-checking for %v", restorePreflightTimeout)
+			return replicaName, errors.Wrapf(reason, "restore preflight failed after re-checking for %v", timeout)
 		}
 		e.log.WithError(reason).Warnf("Restore preflight check did not pass, re-checking in %v; giving up in %v", restorePreflightRetryInterval, time.Until(deadline).Truncate(time.Second))
 		time.Sleep(restorePreflightRetryInterval)
@@ -3992,8 +4003,12 @@ func (e *Engine) ensureReplicaModeForInfoUpdate(replicaName string, replicaStatu
 func (e *Engine) inspectReplicaForInfoUpdate(replicaName string, replicaStatus Backend, hasBackingImage bool, hasSnapshot bool) (*replicaInspection, bool) {
 	view, err := replicaStatus.Get()
 	if err != nil {
-		e.log.WithError(err).Warnf("Engine failed to get backend %s with address %s, mark the mode from %v to ERR", replicaName, replicaStatus.Address(), replicaStatus.Mode())
-		replicaStatus.SetMode(types.ModeERR)
+		prevMode := replicaStatus.Mode()
+		if e.markReplicaERRUnlessLastRW(replicaStatus) {
+			e.log.WithError(err).Warnf("Engine failed to get backend %s with address %s, mark the mode from %v to ERR", replicaName, replicaStatus.Address(), prevMode)
+		} else {
+			e.log.WithError(err).Warnf("Engine failed to get backend %s with address %s, but keeps the mode %v since it is the last RW replica. Its NVMe controller decides when it fails", replicaName, replicaStatus.Address(), prevMode)
+		}
 		return nil, false
 	}
 

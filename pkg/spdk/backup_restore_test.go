@@ -913,17 +913,31 @@ func (s *TestSuite) TestCheckAndUpdateInfoFromReplicasNoLockAppliesBackendView(c
 }
 
 func (s *TestSuite) TestCheckAndUpdateInfoFromReplicasNoLockMarksERROnGetError(c *C) {
-	fmt.Println("Testing checkAndUpdateInfoFromReplicasNoLock marks backend ERR when Backend.Get() returns an error")
+	fmt.Println("Testing checkAndUpdateInfoFromReplicasNoLock marks backend ERR when Backend.Get() returns an error, except the last RW backend")
 
 	e := NewEngine("engine-a", "vol-a", lhtypes.FrontendSPDKTCPBlockdev, 10, make(chan interface{}, 1), defaultTestSnapshotMaxCount, nil)
-	u := newFakeBackend("r1", "10.0.0.1:1234")
-	u.SetMode(lhtypes.ModeRW)
-	u.ViewErr = errors.New("backend unavailable")
-	e.backends = map[string]Backend{"r1": u}
+	e.backends = map[string]Backend{}
+	for _, name := range []string{"r1", "r2", "r3"} {
+		u := newFakeBackend(name, "10.0.0.1:1234")
+		u.SetMode(lhtypes.ModeRW)
+		u.ViewErr = errors.New("backend unavailable")
+		e.backends[name] = u
+	}
 
 	e.checkAndUpdateInfoFromReplicasNoLock()
 
-	c.Assert(e.backends["r1"].Mode(), Equals, lhtypes.Mode(lhtypes.ModeERR))
+	countModes := func() map[lhtypes.Mode]int {
+		modeCount := map[lhtypes.Mode]int{}
+		for _, u := range e.backends {
+			modeCount[u.Mode()]++
+		}
+		return modeCount
+	}
+	c.Assert(countModes(), DeepEquals, map[lhtypes.Mode]int{lhtypes.ModeERR: 2, lhtypes.ModeRW: 1})
+
+	// The last RW backend stays RW no matter how often the check is repeated.
+	e.checkAndUpdateInfoFromReplicasNoLock()
+	c.Assert(countModes(), DeepEquals, map[lhtypes.Mode]int{lhtypes.ModeERR: 2, lhtypes.ModeRW: 1})
 }
 
 func (s *TestSuite) TestResolveReplicaAncestorRoutesBackingImageThroughBackend(c *C) {
@@ -1558,9 +1572,9 @@ func newTestPollGroupIOPaths(usableByBdev map[string]bool) []spdktypes.BdevNvmeP
 func newPreflightTestEngine() (*Engine, func()) {
 	originalListNvmeIOPathsFn := listNvmeIOPathsFn
 	originalInterval := restorePreflightRetryInterval
-	originalTimeout := restorePreflightTimeout
+	originalTimeoutFn := restorePreflightTimeoutFn
 	restorePreflightRetryInterval = time.Millisecond
-	restorePreflightTimeout = 5 * time.Millisecond
+	restorePreflightTimeoutFn = func(*Engine) time.Duration { return 5 * time.Millisecond }
 
 	e := NewEngine("engine-a", "vol-a", lhtypes.FrontendEmpty, 10, make(chan interface{}, 1), defaultTestSnapshotMaxCount, nil)
 	e.backends = map[string]Backend{}
@@ -1574,7 +1588,7 @@ func newPreflightTestEngine() (*Engine, func()) {
 	return e, func() {
 		listNvmeIOPathsFn = originalListNvmeIOPathsFn
 		restorePreflightRetryInterval = originalInterval
-		restorePreflightTimeout = originalTimeout
+		restorePreflightTimeoutFn = originalTimeoutFn
 	}
 }
 

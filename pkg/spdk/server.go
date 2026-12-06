@@ -213,6 +213,7 @@ func NewServer(ctx context.Context, portStart, portEnd int32, newServiceClient S
 
 	// TODO: There is no need to maintain the replica map in cache when we can use one SPDK JSON API call to fetch the Lvol tree/chain info
 	go s.monitoring()
+	go s.monitorReplicaTimeouts()
 
 	return s, nil
 }

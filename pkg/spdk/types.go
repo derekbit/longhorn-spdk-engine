@@ -65,12 +65,25 @@ const (
 	//
 	// If an I/O operation to a replica (base bdev) is unresponsive within 10 seconds, an I/O error is returned,
 	// and the base bdev is deleted after 5 seconds.
+	//
+	// These are the SPDK defaults and the timeouts of the controllers attached by a replica. The controllers an
+	// engine attaches to its replicas follow the engine replica timeout instead. See Engine.setReplicaTimeout.
 	replicaCtrlrLossTimeoutSec  = 15
 	replicaReconnectDelaySec    = 2
 	replicaFastIOFailTimeoutSec = 10
 	replicaTransportAckTimeout  = 10
 	replicaKeepAliveTimeoutMs   = 10000
 	replicaMultipath            = "disable"
+)
+
+const (
+	// defaultEngineReplicaTimeoutSec is the default of the engine-replica-timeout setting.
+	defaultEngineReplicaTimeoutSec = 8
+
+	// The engine waits this many times longer for the last RW replica, like a v1 engine.
+	lastReplicaTimeoutMultiplier = 2
+
+	replicaTimeoutCheckInterval = 1 * time.Second
 )
 
 var (

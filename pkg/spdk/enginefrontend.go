@@ -81,6 +81,9 @@ type EngineFrontend struct {
 	// lastTransientDeviceStateAt is when validation last tolerated one.
 	lastTransientDeviceStateAt time.Time
 
+	// ioTimeoutFailed is whether the last ensureFrontendIOTimeout failed.
+	ioTimeoutFailed bool
+
 	// UpdateCh should not be protected by the engine lock
 	UpdateCh chan interface{}
 
@@ -2821,6 +2824,7 @@ func (ef *EngineFrontend) validateAndUpdateNvmeTcpFrontend() (err error) {
 		if !ef.transientDeviceStateSince.IsZero() && time.Since(ef.lastTransientDeviceStateAt) >= transientDeviceStateClearInterval {
 			ef.forgetTransientDeviceState()
 		}
+		ef.ensureFrontendIOTimeout()
 		if err := ef.loadInitiatorEndpoint(ef.dmDeviceIsBusy); err != nil {
 			return err
 		}
